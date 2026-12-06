@@ -45,6 +45,8 @@ camera_input_combobox: Any | None = None # Placeholder for UI element if needed
 webcam_preview_running: bool = False
 show_fps: bool = False
 live_async_swap: bool = False    # Run the swap model off the live loop (see AsyncLiveSwapper)
+live_async_enhance: bool = False  # Run the face enhancer off the live loop (see AsyncLiveEnhancer)
+live_virtual_cam: bool = False    # Also send live frames to a virtual camera (see modules/virtual_camera.py)
 
 # System Configuration
 max_memory: int | None = None        # Memory limit in GB? (Needs clarification)

@@ -198,6 +198,32 @@ def _get_face_affine(face: Any, input_size: int):
     return M, inv_M
 
 
+def align_face_onnx(frame: np.ndarray, face: Any, input_size: int):
+    """Crop ``face`` from ``frame`` into the model's aligned input space.
+
+    Returns ``(face_crop, inv_M)``, or ``(None, None)`` without landmarks.
+    """
+    M, inv_M = _get_face_affine(face, input_size)
+    if M is None:
+        return None, None
+    face_crop = cv2.warpAffine(
+        frame, M, (input_size, input_size),
+        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
+    )
+    return face_crop, inv_M
+
+
+def infer_face_onnx(
+    session: onnxruntime.InferenceSession, face_crop: np.ndarray, input_size: int
+) -> np.ndarray:
+    """Run the restoration model on an aligned crop; returns a BGR crop."""
+    blob = preprocess_face(face_crop, input_size)
+    with THREAD_SEMAPHORE:
+        input_name = session.get_inputs()[0].name
+        output = run_inference(session, input_name, blob)
+    return postprocess_face(output)
+
+
 def enhance_face_onnx(
     frame: np.ndarray,
     face: Any,
@@ -205,21 +231,17 @@ def enhance_face_onnx(
     input_size: int,
 ) -> np.ndarray:
     """Enhance a single face in the frame using an ONNX face restoration model."""
-    M, inv_M = _get_face_affine(face, input_size)
-    if M is None:
+    face_crop, inv_M = align_face_onnx(frame, face, input_size)
+    if face_crop is None:
         return frame
+    enhanced = infer_face_onnx(session, face_crop, input_size)
+    return paste_face_onnx(frame, enhanced, inv_M, input_size)
 
-    face_crop = cv2.warpAffine(
-        frame, M, (input_size, input_size),
-        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
-    )
 
-    blob = preprocess_face(face_crop, input_size)
-    with THREAD_SEMAPHORE:
-        input_name = session.get_inputs()[0].name
-        output = run_inference(session, input_name, blob)
-    enhanced = postprocess_face(output)
-
+def paste_face_onnx(
+    frame: np.ndarray, enhanced: np.ndarray, inv_M: np.ndarray, input_size: int
+) -> np.ndarray:
+    """Blend an enhanced aligned crop back into ``frame`` with feathered edges."""
     # Create mask for blending (feathered edges)
     mask = np.ones((input_size, input_size), dtype=np.float32)
     border = max(1, input_size // 16)

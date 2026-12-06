@@ -18,6 +18,9 @@ from modules.processors.frame._onnx_enhancer import (
     create_onnx_session,
     warmup_session,
     enhance_face_onnx,
+    align_face_onnx,
+    infer_face_onnx,
+    paste_face_onnx,
 )
 
 NAME = "DLC.FACE-ENHANCER-GPEN256"
@@ -98,6 +101,20 @@ def enhance_face(temp_frame: Frame, face: Face) -> Frame:
     except Exception as e:
         print(f"{NAME}: Error during face enhancement: {e}")
         return temp_frame
+
+
+# Live-preview API used by AsyncLiveEnhancer: align on the caller's thread,
+# infer on the background thread, paste with the current frame's alignment.
+def live_align(temp_frame: Frame, face: Face):
+    return align_face_onnx(temp_frame, face, INPUT_SIZE)
+
+
+def live_infer(face_crop):
+    return infer_face_onnx(get_enhancer(), face_crop, INPUT_SIZE)
+
+
+def live_paste(temp_frame: Frame, enhanced, inv_M) -> Frame:
+    return paste_face_onnx(temp_frame, enhanced, inv_M, INPUT_SIZE)
 
 
 def process_frame(source_face: Face | None, temp_frame: Frame, detected_faces=None) -> Frame:

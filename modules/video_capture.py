@@ -73,6 +73,10 @@ class VideoCapturer:
                         continue
             elif platform.system() == "Linux":
                 self.cap = cv2.VideoCapture(f"/dev/video{self.device_index}")
+            elif platform.system() == "Darwin":
+                # Same backend the camera picker enumerates with, so the
+                # index chosen there names the same device here.
+                self.cap = cv2.VideoCapture(self.device_index, cv2.CAP_AVFOUNDATION)
             else:
                 self.cap = cv2.VideoCapture(self.device_index)
 

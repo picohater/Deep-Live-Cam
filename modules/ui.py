@@ -68,6 +68,8 @@ from modules.face_analyser import (
 )
 from modules.gettext import LanguageManager
 from modules.gpu_processing import gpu_cvt_color, gpu_flip, gpu_resize
+from modules.processors.frame.async_enhancer import AsyncLiveEnhancer
+from modules.virtual_camera import VirtualCameraOutput
 from modules.processors.frame.core import get_frame_processors_modules
 from modules.utilities import (
     has_image_extension,
@@ -227,6 +229,13 @@ WORKER_SHUTDOWN_GRACE_MS = 30000
 # async swap result. A short detector miss keeps it, so the swap resumes at
 # once instead of showing the real face for a whole inference.
 ASYNC_SWAP_FACE_LOSS_GRACE_S = 0.5
+
+# Live-preview enhancer processors and the fp_ui key that switches each on.
+LIVE_ENHANCER_KEYS = {
+    "DLC.FACE-ENHANCER": "face_enhancer",
+    "DLC.FACE-ENHANCER-GPEN256": "face_enhancer_gpen256",
+    "DLC.FACE-ENHANCER-GPEN512": "face_enhancer_gpen512",
+}
 _MAPPER: Optional["MapperDialog"] = None
 _LIVE_MAPPER: Optional["LiveMapperDialog"] = None
 _LANG: Optional[LanguageManager] = None
@@ -332,6 +341,8 @@ def save_switch_states():
         "fp_ui": modules.globals.fp_ui,
         "show_fps": modules.globals.show_fps,
         "live_async_swap": modules.globals.live_async_swap,
+        "live_async_enhance": modules.globals.live_async_enhance,
+        "live_virtual_cam": modules.globals.live_virtual_cam,
         "mouth_mask": modules.globals.mouth_mask,
         "show_mouth_mask_box": modules.globals.show_mouth_mask_box,
         "mouth_mask_size": modules.globals.mouth_mask_size,
@@ -362,6 +373,8 @@ def load_switch_states():
         modules.globals.fp_ui = state.get("fp_ui", {"face_enhancer": False})
         modules.globals.show_fps = state.get("show_fps", False)
         modules.globals.live_async_swap = state.get("live_async_swap", False)
+        modules.globals.live_async_enhance = state.get("live_async_enhance", False)
+        modules.globals.live_virtual_cam = state.get("live_virtual_cam", False)
         # Mouth mask always starts disabled (slider at 0) on launch,
         # regardless of the persisted value — enable it explicitly each session.
         modules.globals.mouth_mask_size = 0.0
@@ -434,6 +447,30 @@ def check_and_ignore_nsfw(target, destroy: Optional[Callable] = None) -> bool:
 # ─── camera enumeration (unchanged from tk version) ──────────────────────
 
 
+_BUILTIN_CAMERA_HINTS = ("macbook", "facetime", "built-in", "imac", "studio display")
+_VIRTUAL_CAMERA_HINTS = ("virtual", "obs", "snap camera", "mmhmm", "camo", "zoom")
+
+
+def order_mac_cameras(found: List[Tuple[int, str]]) -> Tuple[List[int], List[str]]:
+    """Order macOS cameras for the picker: the Mac's own camera first (so it
+    is selected by default), then other real cameras (iPhone, USB webcams),
+    then virtual cameras such as OBS Virtual Camera, which would otherwise
+    feed the app's own output back into it. Returns (indices, names)."""
+    def rank(item: Tuple[int, str]) -> Tuple[int, int]:
+        index, name = item
+        lowered = name.lower()
+        if any(h in lowered for h in _VIRTUAL_CAMERA_HINTS):
+            group = 2
+        elif any(h in lowered for h in _BUILTIN_CAMERA_HINTS):
+            group = 0
+        else:
+            group = 1
+        return group, index
+
+    ordered = sorted(found, key=rank)
+    return [i for i, _ in ordered], [n for _, n in ordered]
+
+
 def get_available_cameras() -> Tuple[List[int], List[str]]:
     if platform.system() == "Windows":
         try:
@@ -447,7 +484,16 @@ def get_available_cameras() -> Tuple[List[int], List[str]]:
             return [], ["No cameras found"]
 
     if platform.system() == "Darwin":
-        return [0, 1], ["Camera 0", "Camera 1"]
+        try:
+            from cv2_enumerate_cameras import enumerate_cameras
+
+            found = [(c.index, c.name) for c in enumerate_cameras(cv2.CAP_AVFOUNDATION)]
+        except Exception as exc:
+            print(f"Error detecting cameras: {exc}")
+            found = []
+        if not found:
+            return [0, 1], ["Camera 0", "Camera 1"]
+        return order_mac_cameras(found)
 
     # Linux probe
     indices: List[int] = []
@@ -507,9 +553,6 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(
             f"{modules.metadata.name} {modules.metadata.version} {modules.metadata.edition}"
         )
-        self.setMinimumSize(ROOT_WIDTH, ROOT_HEIGHT)
-        self.resize(ROOT_WIDTH, ROOT_HEIGHT)
-
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
@@ -543,6 +586,14 @@ class MainWindow(QMainWindow):
         footer.setCursor(Qt.CursorShape.PointingHandCursor)
         footer.mousePressEvent = lambda _e: webbrowser.open("https://deeplivecam.net")
         layout.addWidget(footer)
+
+        # Size the window from the layout's real minimum so rows are never
+        # squeezed/overlapped (font metrics differ per platform, e.g. macOS).
+        need = root.minimumSizeHint()
+        min_w = max(ROOT_WIDTH, need.width())
+        min_h = max(ROOT_HEIGHT, need.height())
+        self.setMinimumSize(min_w, min_h)
+        self.resize(min_w, min_h)
 
     # ── image row ────────────────────────────────────────────────────────
 
@@ -827,6 +878,40 @@ class MainWindow(QMainWindow):
             )
         )
         grid.addWidget(self.sw_async_swap, 3, 0, 1, 3)
+
+        # Row 4: async enhancer
+        self.sw_async_enhance = _Switch(
+            _("Async enhancer"), modules.globals.live_async_enhance,
+            _("Run the face enhancer (GFPGAN / GPEN) in the background so it "
+              "no longer limits the live preview's FPS. The enhanced face "
+              "follows the head on every frame, but its detail updates only "
+              "as fast as the enhancer runs, so it trails expressions slightly. "
+              "Single-face mode only: not used with Many faces or Map faces."),
+        )
+        self.sw_async_enhance.toggled.connect(
+            lambda v: (
+                setattr(modules.globals, "live_async_enhance", v),
+                save_switch_states(),
+            )
+        )
+        grid.addWidget(self.sw_async_enhance, 4, 0, 1, 3)
+
+        # Row 5: virtual camera output
+        self.sw_virtual_cam = _Switch(
+            _("Virtual camera"), modules.globals.live_virtual_cam,
+            _("Also send the live result to a virtual camera, so Discord, "
+              "Zoom or FaceTime can use it: choose 'OBS Virtual Camera' as the "
+              "camera there. Needs OBS Studio installed with its Virtual "
+              "Camera enabled once; the OBS app itself does not need to run. "
+              "Can be switched on or off while Live is running."),
+        )
+        self.sw_virtual_cam.toggled.connect(
+            lambda v: (
+                setattr(modules.globals, "live_virtual_cam", v),
+                save_switch_states(),
+            )
+        )
+        grid.addWidget(self.sw_virtual_cam, 5, 0, 1, 3)
 
         grid.setColumnStretch(1, 1)
         return card
@@ -1202,6 +1287,8 @@ class _ProcessingWorker(QThread):
     def run(self) -> None:
         frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
         async_swapper = None
+        async_enhancer = None
+        virtual_cam = None
         face_lost_at = None
         source_image = None
         last_source_path = None
@@ -1235,7 +1322,11 @@ class _ProcessingWorker(QThread):
                     reported_source_error = None
                     if async_swapper is not None:
                         async_swapper.clear()
+                    if async_enhancer is not None:
+                        async_enhancer.clear()
                 elif source_path != last_source_path:
+                    if async_enhancer is not None:
+                        async_enhancer.clear()
                     source_frame = imread_unicode(source_path)
                     if source_frame is None:
                         # Clear the cached path along with the image. It keeps
@@ -1257,6 +1348,14 @@ class _ProcessingWorker(QThread):
                         last_source_path = source_path
                         reported_source_error = None
                         source_image = get_one_face(source_frame)
+                        if source_image is None:
+                            # Without a source face every swap is skipped and
+                            # the preview shows the camera unchanged; say so.
+                            update_status(
+                                "No face found in the source image, so nothing "
+                                "is being swapped. Choose a clear, front-facing "
+                                "photo of one person with Select a face."
+                            )
 
                 det_count += 1
                 if det_count % det_interval == 0:
@@ -1279,19 +1378,25 @@ class _ProcessingWorker(QThread):
                 if modules.globals.mouth_mask and cached_faces:
                     ensure_landmarks(temp_frame, cached_faces)
 
+                async_enhance_used = False
                 for fp in frame_processors:
-                    if fp.NAME == "DLC.FACE-ENHANCER":
-                        if modules.globals.fp_ui["face_enhancer"]:
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
+                    enhancer_key = LIVE_ENHANCER_KEYS.get(fp.NAME)
+                    if enhancer_key is not None:
+                        if not modules.globals.fp_ui.get(enhancer_key, False):
+                            continue
+                        if (
+                            modules.globals.live_async_enhance
+                            and not modules.globals.many_faces
+                            and cached_target_face is not None
+                            and hasattr(fp, "live_infer")
+                        ):
+                            if async_enhancer is None:
+                                async_enhancer = AsyncLiveEnhancer()
+                            temp_frame = async_enhancer.enhance(
+                                fp, temp_frame, cached_target_face
                             )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
+                            async_enhance_used = True
+                        else:
                             temp_frame = fp.process_frame(
                                 None, temp_frame, detected_faces=cached_faces
                             )
@@ -1338,6 +1443,14 @@ class _ProcessingWorker(QThread):
                     )
                 ):
                     async_swapper.clear()
+                # Same for the async enhancer; when it was not used this frame
+                # for any other reason (switched off, enhancer deselected,
+                # many faces) its result is stale straight away.
+                if async_enhancer is not None and not async_enhance_used and (
+                    cached_target_face is not None
+                    or time.monotonic() - face_lost_at > ASYNC_SWAP_FACE_LOSS_GRACE_S
+                ):
+                    async_enhancer.clear()
             else:
                 modules.globals.target_path = None
                 # Single-face state goes stale while map-faces runs: resume
@@ -1346,6 +1459,8 @@ class _ProcessingWorker(QThread):
                 cached_many_faces = None
                 if async_swapper is not None:
                     async_swapper.clear()
+                if async_enhancer is not None:
+                    async_enhancer.clear()
                 for fp in frame_processors:
                     if fp.NAME == "DLC.FACE-ENHANCER":
                         if modules.globals.fp_ui["face_enhancer"]:
@@ -1363,6 +1478,18 @@ class _ProcessingWorker(QThread):
                 fps = frame_count / (current_time - prev_time)
                 frame_count = 0
                 prev_time = current_time
+
+            # Virtual camera gets the result before the FPS overlay is drawn.
+            if modules.globals.live_virtual_cam:
+                if virtual_cam is None:
+                    virtual_cam = VirtualCameraOutput(
+                        fps=self._fps, on_error=update_status, on_start=update_status
+                    )
+                virtual_cam.send(temp_frame)
+            elif virtual_cam is not None:
+                virtual_cam.close()
+                virtual_cam = None
+                update_status("Virtual camera off.")
 
             if modules.globals.show_fps:
                 cv2.putText(
@@ -1384,6 +1511,10 @@ class _ProcessingWorker(QThread):
 
         if async_swapper is not None:
             async_swapper.close()
+        if async_enhancer is not None:
+            async_enhancer.close()
+        if virtual_cam is not None:
+            virtual_cam.close()
 
 
 class WebcamPreviewWindow(QWidget):

@@ -390,6 +390,50 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
     return temp_frame
 
 
+def _session_align_size(session) -> int:
+    try:
+        size = int(session.get_inputs()[0].shape[2])
+        return size if size > 0 else 512
+    except (ValueError, TypeError, IndexError):
+        return 512
+
+
+# Live-preview API used by AsyncLiveEnhancer: align on the caller's thread,
+# infer on the background thread, paste with the current frame's alignment.
+# Until the background thread has loaded the model, assume the standard
+# 512x512 input rather than block the caller on loading it.
+def live_align(temp_frame: Frame, face: Face):
+    if not hasattr(face, "kps") or face.kps is None:
+        return None, None
+    landmarks_5 = face.kps.astype(np.float32)
+    if landmarks_5.shape[0] < 5:
+        return None, None
+    session = FACE_ENHANCER
+    align_size = 512 if session is None else _session_align_size(session)
+    return _align_face(temp_frame, landmarks_5, output_size=align_size)
+
+
+def live_infer(aligned_face: np.ndarray) -> np.ndarray:
+    from modules.processors.frame._onnx_enhancer import run_inference
+
+    session = get_face_enhancer()
+    size = aligned_face.shape[0]
+    with THREAD_SEMAPHORE:
+        output = run_inference(
+            session, session.get_inputs()[0].name, _preprocess_face(aligned_face)
+        )
+    enhanced = _postprocess_face(output)
+    if enhanced.shape[:2] != (size, size):
+        enhanced = cv2.resize(enhanced, (size, size), interpolation=cv2.INTER_LANCZOS4)
+    return enhanced
+
+
+def live_paste(temp_frame: Frame, enhanced: np.ndarray, affine_matrix) -> Frame:
+    return _paste_back(
+        temp_frame, enhanced, affine_matrix, output_size=enhanced.shape[0]
+    )
+
+
 def process_frame(source_face: Face | None, temp_frame: Frame,
                    detected_faces=None) -> Frame:
     """Processes a frame: enhances face if detected."""
