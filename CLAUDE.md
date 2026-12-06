@@ -19,8 +19,9 @@ nix develop                    # or direnv (.envrc: `use flake path:.`): python3
 # Checks
 .venv/bin/python -m unittest discover -s tests -q          # tests (unittest; pytest also works)
 ruff check                                                 # CI pins ruff 0.15.7
-python -m compileall -q run.py tkinter_fix.py modules      # CI compile check (Python 3.11)
-mypy --config-file mypi.ini                                # file name is a typo; not run in CI
+python -m compileall -q run.py benchmark_pipeline.py modules tests  # CI compile check (Python 3.11)
+python scripts/check_locales.py [--fix]                    # locales vs UI strings (CI)
+mypy                                                       # uses mypy.ini; not run in CI
 python benchmark_pipeline.py                               # per-stage timing on 200 webcam frames
 ```
 
@@ -47,18 +48,18 @@ Ruff only enforces `E701, E711, E712, F401, F541` (`pyproject.toml`). Mark inten
 - `utilities.py`: ffmpeg helpers (`extract_frames`, `create_video`, `restore_audio`, `detect_fps`), temp files, `normalize_output_path`, `is_image`/`is_video`.
 - `video_capture.py`, `capturer.py`: camera capture (pygrabber on Windows) and reading frames from files.
 - `virtual_camera.py`: sends live output to pyvirtualcam.
-- `predicter.py`: NSFW filter (opennsfw2 on Keras 3, because TensorFlow has no 3.14 wheels).
+- `predicter.py`: NSFW filter (opennsfw2 on Keras 3; `jax` is the backend because TensorFlow has no 3.14 wheels). opennsfw2 is imported lazily; `check_and_ignore_nsfw` skips processing with a message if the filter can't load.
 - `cluster_analysis.py`: k-means over face embeddings, used by `--map-faces`.
-- `gettext.py` (`LanguageManager`), `paths.py` (`ROOT_DIR`, `MODELS_DIR`), `metadata.py` (name/version), `typing.py`/`custom_types.py` (`Frame`, `Face`).
+- `gettext.py` (`LanguageManager`), `paths.py` (`ROOT_DIR`, `MODELS_DIR`), `metadata.py` (name/version), `typing.py` (`Frame`, `Face`).
 - `__init__.py`: Unicode-safe `cv2.imread`/`imwrite` patches.
 
 `modules/processors/frame/`
 - `core.py`: `FRAME_PROCESSORS_INTERFACE`, `ALLOWED_PROCESSORS`, `load_frame_processor_module`, `get_frame_processors_modules`, `set_frame_processors_modules_from_ui`, `multi_process_frame`, `process_video`, `process_video_in_memory`.
 - `face_swapper.py` (~1800 lines): inswapper. `get_face_swapper` (per-provider session options, optional CUDA-graph session), `swap_face`, `_fast_paste_back`, `AsyncLiveSwapper`, Poisson blend, mouth mask, color transfer, interpolation.
 - `face_enhancer.py`: GFPGAN through onnxruntime only (no torch/gfpgan package). Live API: `live_align`, `live_infer`, `live_paste`.
-- `face_enhancer_gpen256.py`, `face_enhancer_gpen512.py`: GPEN-BFR, built on the shared `_onnx_enhancer.py`.
+- `face_enhancer_gpen256.py`, `face_enhancer_gpen512.py`: thin wrappers binding a `_gpen.GpenEnhancer(size)`'s methods as module functions; ONNX helpers in `_onnx_enhancer.py`.
 - `async_enhancer.py`: `AsyncLiveEnhancer`, which runs the enhancer off the preview thread.
-- `face_masking.py`: mouth, eye and eyebrow masks.
+- `face_masking.py`: the only copy of the swapper's masks (face mask, mouth mask cut-out/paste/visualization, color transfer).
 
 ## Frame processor contract
 
@@ -98,8 +99,8 @@ Existing processors also implement `process_frames`, `process_frame_v2` and `liv
 - Python: the README says 3.11–3.14 (3.14 recommended), but ruff targets py310, CI compiles on 3.11, and `pre_check` accepts ≥3.9.
 - onnxruntime is pinned per platform in `requirements.txt`: 1.28.0 on macOS arm64, 1.23.0 on macOS Intel, `onnxruntime-gpu==1.26.0` elsewhere. The README's DML/CoreML/OpenVINO instructions are older (1.21.0). **Never install `onnxruntime-silicon`**; `setup-macos.sh` removes it.
 - torch and tensorflow are optional; `core.py` imports them inside a try block.
-- The UI is PySide6, but the README still mentions tkinter. `modules/ui_tooltip.py`, `modules/ui.json`, both `tkinter_fix.py` copies and `modules/run.py` are CustomTkinter-era leftovers. `tkinter_fix.py` (root) is still in the CI compile step.
-- `--keep-audio` is `store_true` with `default=True`, so it cannot be turned off from the CLI.
+- UI strings: after adding or changing a translatable string (`_()`, `update_status`/`set_status` literals, `make(...)` switch labels), run `python scripts/check_locales.py --fix`. f-strings are not translatable.
+- Tests that stub `sys.modules` must restore it (`patch.dict(sys.modules)`), or later tests import the stubs.
 - `--max-memory` defaults to 4 GB on macOS and 16 GB elsewhere.
 - On macOS the camera permission belongs to the `.app` bundle (or the terminal that launches it). `tests/test_mac_camera_order.py` covers camera ordering.
 - `.gitignore` excludes `*.onnx`, `/models`, `*.png`, `*.mp4`, `*.bat`, `switch_states.json` and `/.claude`.

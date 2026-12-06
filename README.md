@@ -182,14 +182,20 @@ pip install -r requirements.txt
 
 **For macOS:**
 
-Apple Silicon (M1 through M5) requires specific setup:
+Apple Silicon (M1 through M5): the quickest route is the setup script, which
+finds or installs Python 3.14, creates `.venv`, installs the requirements and
+ffmpeg, downloads the core models and launches the app (`--no-run` to skip the
+launch):
 
 ```bash
-# Install Python 3.14
-brew install python@3.14
+./setup-macos.sh
+```
 
-# Install tkinter package (required for the GUI)
-brew install python-tk@3.14
+Or set it up by hand:
+
+```bash
+# Install Python 3.14 (the GUI is PySide6, so no tkinter package is needed)
+brew install python@3.14
 
 # Create and activate virtual environment with Python 3.14
 python3.14 -m venv venv
@@ -198,6 +204,9 @@ source venv/bin/activate
 # Install dependencies
 pip install -r requirements.txt
 ```
+
+To get a double-clickable app that holds the camera permission, run
+`./make-macos-app.sh` (installs `~/Applications/Deep-Live-Cam.app`).
 
 ** In case something goes wrong and you need to reinstall the virtual environment **
 
@@ -211,11 +220,6 @@ source venv/bin/activate
 
 # install the dependencies again
 pip install -r requirements.txt
-
-# gfpgan and basicsrs issue fix
-pip install git+https://github.com/xinntao/BasicSR.git@master
-pip uninstall gfpgan -y
-pip install git+https://github.com/TencentARC/GFPGAN.git@master
 ```
 
 **Run:** If you don't have a GPU, you can run Deep-Live-Cam using `python run.py`. Note that initial execution will download models (~300MB).
@@ -266,7 +270,6 @@ python3.14 run.py --execution-provider coreml
 **Important Notes for macOS:**
 - Python 3.11 is the minimum (onnxruntime dropped 3.10); 3.14 is recommended
 - Always run with `python3.14` command not just `python` if you have multiple Python versions installed
-- If you get error about `_tkinter` missing, reinstall the tkinter package: `brew reinstall python-tk@3.14`
 - If you get model loading errors, check that your models are in the correct folder
 - If you encounter conflicts with other Python versions, consider uninstalling them:
   ```bash
@@ -280,14 +283,10 @@ python3.14 run.py --execution-provider coreml
   brew cleanup
   ```
 
-**CoreML Execution Provider (Apple Legacy)**
+**CoreML Execution Provider (Apple Legacy / Intel Macs)**
 
-1. Install dependencies:
-
-```bash
-pip uninstall onnxruntime onnxruntime-coreml
-pip install onnxruntime-coreml==1.21.0
-```
+1. No extra install step is needed: `requirements.txt` installs `onnxruntime`
+   1.23.0 on Intel Macs, which includes the CoreML execution provider.
 
 2. Usage:
 

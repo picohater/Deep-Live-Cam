@@ -1,4 +1,15 @@
-just put the models in this folder -
+Models are downloaded automatically on first use. To install them by hand,
+put these files in this folder:
 
+Required:
 https://huggingface.co/hacksider/deep-live-cam/resolve/main/inswapper_128_fp16.onnx?download=true
+
+Face enhancers (only needed if you enable them):
 https://huggingface.co/hacksider/deep-live-cam/resolve/main/gfpgan-1024.onnx?download=true
+https://huggingface.co/hacksider/deep-live-cam/resolve/main/GPEN-BFR-256.onnx?download=true
+https://huggingface.co/hacksider/deep-live-cam/resolve/main/GPEN-BFR-512.onnx?download=true
+
+GPEN mirror: https://github.com/harisreedhar/Face-Upscalers-ONNX/releases/tag/GPEN-BFR
+
+Files named *_coreml*.onnx are generated on Apple Silicon and can be deleted;
+they are rebuilt automatically.
