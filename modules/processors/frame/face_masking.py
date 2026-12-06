@@ -1,577 +1,484 @@
+"""Face-region masks used by the face swapper.
+
+Face mask, mouth mask (cut-out, paste-back, debug visualization) and
+LAB color transfer. face_swapper imports these; keep a single copy here.
+"""
 import cv2
 import numpy as np
-from modules.typing import Face, Frame
+
 import modules.globals
 from modules.gpu_processing import gpu_gaussian_blur, gpu_resize
+from modules.typing import Face, Frame
 
-def apply_color_transfer(source, target):
-    """
-    Apply color transfer from target to source image using LAB color space.
-    Uses float32 throughout for performance (sufficient precision for 8-bit images).
-    """
-    # Convert to float32 [0,1] range for proper LAB conversion
-    source_f32 = source.astype(np.float32) / 255.0
-    target_f32 = target.astype(np.float32) / 255.0
-
-    source_lab = cv2.cvtColor(source_f32, cv2.COLOR_BGR2LAB)
-    target_lab = cv2.cvtColor(target_f32, cv2.COLOR_BGR2LAB)
-
-    source_mean, source_std = cv2.meanStdDev(source_lab)
-    target_mean, target_std = cv2.meanStdDev(target_lab)
-
-    # Reshape mean and std to be broadcastable (already float64 from meanStdDev, cast to f32)
-    source_mean = source_mean.reshape(1, 1, 3).astype(np.float32)
-    source_std = np.maximum(source_std.reshape(1, 1, 3), 1e-6).astype(np.float32)
-    target_mean = target_mean.reshape(1, 1, 3).astype(np.float32)
-    target_std = target_std.reshape(1, 1, 3).astype(np.float32)
-
-    # Perform the color transfer in LAB space
-    result_lab = (source_lab - source_mean) * (target_std / source_std) + target_mean
-
-    # Convert back to BGR and uint8
-    result_bgr = cv2.cvtColor(result_lab, cv2.COLOR_LAB2BGR)
-    return np.clip(result_bgr * 255.0, 0, 255).astype(np.uint8)
-
-def create_face_mask(face: Face, frame: Frame) -> np.ndarray:
-    mask = np.zeros(frame.shape[:2], dtype=np.uint8)
-    landmarks = face.landmark_2d_106
-    if landmarks is not None:
-        # Convert landmarks to int32
-        landmarks = landmarks.astype(np.int32)
-
-        # Extract facial features
-        right_side_face = landmarks[0:16]
-        left_side_face = landmarks[17:32]
-        right_eye = landmarks[33:42]
-        right_eye_brow = landmarks[43:51]
-        left_eye = landmarks[87:96]
-        left_eye_brow = landmarks[97:105]
-
-        # Calculate padding
-        padding = int(
-            np.linalg.norm(right_side_face[0] - left_side_face[-1]) * 0.05
-        )  # 5% of face width
-
-        # Create a slightly larger convex hull for padding
-        face_outline = landmarks[0:33]
-        hull = cv2.convexHull(face_outline)
-        # Vectorized hull padding — expand each point outward from center
-        center = np.mean(face_outline, axis=0, dtype=np.float32)
-        hull_pts = hull.reshape(-1, 2).astype(np.float32)
-        directions = hull_pts - center
-        norms = np.linalg.norm(directions, axis=1, keepdims=True)
-        norms = np.maximum(norms, 1e-6)  # avoid division by zero
-        directions /= norms
-        hull_padded = (hull_pts + directions * padding).astype(np.int32)
-
-        # Fill the padded convex hull
-        cv2.fillConvexPoly(mask, hull_padded, 255)
-
-        # Smooth the mask edges (GPU-accelerated when available)
-        mask = gpu_gaussian_blur(mask, (5, 5), 3)
-
-    return mask
 
 def create_lower_mouth_mask(
     face: Face, frame: Frame
 ) -> (np.ndarray, np.ndarray, tuple, np.ndarray):
     mask = np.zeros(frame.shape[:2], dtype=np.uint8)
     mouth_cutout = None
-    lower_lip_polygon = None
-    mouth_box = (0,0,0,0)
+    lower_lip_polygon = None # Initialize
+    mouth_box = (0,0,0,0) # Initialize
+
+    # Validate face and landmarks
+    if face is None or not hasattr(face, 'landmark_2d_106'):
+        # print("Warning: Invalid face object passed to create_lower_mouth_mask.")
+        return mask, mouth_cutout, mouth_box, lower_lip_polygon
 
     landmarks = face.landmark_2d_106
-    if landmarks is not None:
-        # Use outer mouth landmarks (52-71) to capture the full mouth area
-        lower_lip_order = list(range(52, 72))
-        
+
+    # Check landmark validity
+    if landmarks is None or not isinstance(landmarks, np.ndarray) or landmarks.shape[0] < 106:
+        # print("Warning: Invalid or insufficient landmarks for mouth mask.")
+        return mask, mouth_cutout, mouth_box, lower_lip_polygon
+
+    try: # Wrap main logic in try-except
+        # Outer mouth/lip landmarks (52-63) — the lip outline only. In this
+        # repo's insightface 2d106 convention these 12 points, taken in index
+        # order, form a SIMPLE (non-self-intersecting) closed polygon that
+        # cv2.fillPoly fills as one solid region directly over the mouth.
+        # This is the last shipped, known-good landmark set; range(52,72)
+        # (the regression) added the inner-lip points and made the path
+        # self-intersect, and the ancient [65,66,62,...,0,8,7...] indices
+        # belong to a different/older landmark convention (they land on the
+        # inner lip + random jaw points, so the mask never covers the mouth).
+        lower_lip_order = list(range(52, 64))
+
+        # All indices must be valid for the loaded landmark set
         if max(lower_lip_order) >= landmarks.shape[0]:
+            # print(f"Warning: Landmark index out of bounds for shape {landmarks.shape[0]}.")
             return mask, mouth_cutout, mouth_box, lower_lip_polygon
 
         lower_lip_landmarks = landmarks[lower_lip_order].astype(np.float32)
 
-        # Calculate the center of the landmarks
+        # Filter out potential NaN or Inf values in landmarks
+        if not np.all(np.isfinite(lower_lip_landmarks)):
+            # print("Warning: Non-finite values detected in lower lip landmarks.")
+            return mask, mouth_cutout, mouth_box, lower_lip_polygon
+
         center = np.mean(lower_lip_landmarks, axis=0)
+        if not np.all(np.isfinite(center)): # Check center calculation
+            # print("Warning: Could not calculate valid center for mouth mask.")
+            return mask, mouth_cutout, mouth_box, lower_lip_polygon
 
-        # Expand the landmarks outward using the mouth_mask_size
+        # Drive expansion from the Mouth Mask slider so it actually responds.
+        # The known-good version expanded by the now-unused mask_down_size
+        # constant, which is why the slider had no effect.
+        # s: 0.0 (slider ~0, tight lip outline) -> 1.0 (slider 100, mouth->chin).
         mouth_mask_size = getattr(modules.globals, "mouth_mask_size", 0.0) # 0-100 slider
-        expansion_factor = 1 + (mouth_mask_size / 100.0) * 2.5
+        s = max(0.0, min(1.0, mouth_mask_size / 100.0))
 
-        # Expand with extra downward bias toward chin
+        # Uniformly scaling a simple polygon about its centroid keeps it simple
+        # (no self-intersection). x grows with expansion_factor; points below
+        # centre (toward the chin) also get an extra downward stretch so high
+        # slider values reach from the mouth down to the chin.
+        expansion_factor = 1.0 + s * 2.0          # 1.0x -> 3.0x
+        chin_bias = 1.0 + s * 2.0                  # extra downward stretch
         offsets = lower_lip_landmarks - center
-        chin_bias = 1 + (mouth_mask_size / 100.0) * 1.5
-        scale_y = np.where(offsets[:, 1] > 0, expansion_factor * chin_bias, expansion_factor)
+        scale_y = np.where(offsets[:, 1] > 0,
+                           expansion_factor * chin_bias, expansion_factor)
         expanded_landmarks = lower_lip_landmarks.copy()
         expanded_landmarks[:, 0] = center[0] + offsets[:, 0] * expansion_factor
         expanded_landmarks[:, 1] = center[1] + offsets[:, 1] * scale_y
 
-        # Convert back to integer coordinates
+        # Ensure landmarks are finite after adjustments
+        if not np.all(np.isfinite(expanded_landmarks)):
+            # print("Warning: Non-finite values detected after expanding landmarks.")
+            return mask, mouth_cutout, mouth_box, lower_lip_polygon
+
         expanded_landmarks = expanded_landmarks.astype(np.int32)
 
-        # Calculate bounding box for the expanded lower mouth
         min_x, min_y = np.min(expanded_landmarks, axis=0)
         max_x, max_y = np.max(expanded_landmarks, axis=0)
 
-        # Add some padding to the bounding box
-        padding = int((max_x - min_x) * 0.1)  # 10% padding
-        min_x = max(0, min_x - padding)
-        min_y = max(0, min_y - padding)
-        max_x = min(frame.shape[1], max_x + padding)
-        max_y = min(frame.shape[0], max_y + padding)
+        # Add padding *after* initial min/max calculation
+        padding_ratio = 0.1 # Percentage padding
+        padding_x = int((max_x - min_x) * padding_ratio)
+        padding_y = int((max_y - min_y) * padding_ratio) # Use y-range for y-padding
 
-        # Ensure the bounding box dimensions are valid
-        if max_x <= min_x or max_y <= min_y:
-            if (max_x - min_x) <= 1:
-                max_x = min_x + 1
-            if (max_y - min_y) <= 1:
-                max_y = min_y + 1
+        # Apply padding and clamp to frame boundaries
+        frame_h, frame_w = frame.shape[:2]
+        min_x = max(0, min_x - padding_x)
+        min_y = max(0, min_y - padding_y)
+        max_x = min(frame_w, max_x + padding_x)
+        max_y = min(frame_h, max_y + padding_y)
 
-        # Create the mask
-        mask_roi = np.zeros((max_y - min_y, max_x - min_x), dtype=np.uint8)
-        # Shift polygon coordinates relative to the ROI's top-left corner
-        polygon_relative_to_roi = expanded_landmarks - [min_x, min_y]
-        cv2.fillPoly(mask_roi, [polygon_relative_to_roi], 255)
 
-        # Apply Gaussian blur to soften the mask edges (GPU-accelerated when available)
-        mask_roi = gpu_gaussian_blur(mask_roi, (15, 15), 5)
+        if max_x > min_x and max_y > min_y:
+            # Create the mask ROI
+            mask_roi_h = max_y - min_y
+            mask_roi_w = max_x - min_x
+            mask_roi = np.zeros((mask_roi_h, mask_roi_w), dtype=np.uint8)
 
-        # Place the mask ROI in the full-sized mask
-        mask[min_y:max_y, min_x:max_x] = mask_roi
+            # Shift polygon coordinates relative to the ROI's top-left corner
+            polygon_relative_to_roi = expanded_landmarks - [min_x, min_y]
 
-        # Extract the masked area from the frame
-        mouth_cutout = frame[min_y:max_y, min_x:max_x].copy()
+            # Draw polygon on the ROI mask
+            cv2.fillPoly(mask_roi, [polygon_relative_to_roi], 255)
 
-        # Return the expanded lower lip polygon in original frame coordinates
-        lower_lip_polygon = expanded_landmarks
-        mouth_box = (min_x, min_y, max_x, max_y)
+            # Apply Gaussian blur (GPU-accelerated when available)
+            blur_k_size = getattr(modules.globals, "mask_blur_kernel", 15) # Default 15
+            blur_k_size = max(1, blur_k_size // 2 * 2 + 1) # Ensure odd
+            mask_roi = gpu_gaussian_blur(mask_roi, (blur_k_size, blur_k_size), 0)
 
-    return mask, mouth_cutout, mouth_box, lower_lip_polygon
-
-def create_eyes_mask(face: Face, frame: Frame) -> (np.ndarray, np.ndarray, tuple, np.ndarray):
-    mask = np.zeros(frame.shape[:2], dtype=np.uint8)
-    eyes_cutout = None
-    landmarks = face.landmark_2d_106
-    if landmarks is not None:
-        # Left eye landmarks (87-96) and right eye landmarks (33-42)
-        left_eye = landmarks[87:96]
-        right_eye = landmarks[33:42]
-        
-        # Calculate centers and dimensions for each eye
-        left_eye_center = np.mean(left_eye, axis=0).astype(np.int32)
-        right_eye_center = np.mean(right_eye, axis=0).astype(np.int32)
-        
-        # Calculate eye dimensions with size adjustment
-        def get_eye_dimensions(eye_points):
-            x_coords = eye_points[:, 0]
-            y_coords = eye_points[:, 1]
-            width = int((np.max(x_coords) - np.min(x_coords)) * (1 + modules.globals.mask_down_size * modules.globals.eyes_mask_size))
-            height = int((np.max(y_coords) - np.min(y_coords)) * (1 + modules.globals.mask_down_size * modules.globals.eyes_mask_size))
-            return width, height
-        
-        left_width, left_height = get_eye_dimensions(left_eye)
-        right_width, right_height = get_eye_dimensions(right_eye)
-        
-        # Add extra padding
-        padding = int(max(left_width, right_width) * 0.2)
-        
-        # Calculate bounding box for both eyes
-        min_x = min(left_eye_center[0] - left_width//2, right_eye_center[0] - right_width//2) - padding
-        max_x = max(left_eye_center[0] + left_width//2, right_eye_center[0] + right_width//2) + padding
-        min_y = min(left_eye_center[1] - left_height//2, right_eye_center[1] - right_height//2) - padding
-        max_y = max(left_eye_center[1] + left_height//2, right_eye_center[1] + right_height//2) + padding
-        
-        # Ensure coordinates are within frame bounds
-        min_x = max(0, min_x)
-        min_y = max(0, min_y)
-        max_x = min(frame.shape[1], max_x)
-        max_y = min(frame.shape[0], max_y)
-        
-        # Create mask for the eyes region
-        mask_roi = np.zeros((max_y - min_y, max_x - min_x), dtype=np.uint8)
-        
-        # Draw ellipses for both eyes
-        left_center = (left_eye_center[0] - min_x, left_eye_center[1] - min_y)
-        right_center = (right_eye_center[0] - min_x, right_eye_center[1] - min_y)
-        
-        # Calculate axes lengths (half of width and height)
-        left_axes = (left_width//2, left_height//2)
-        right_axes = (right_width//2, right_height//2)
-        
-        # Draw filled ellipses
-        cv2.ellipse(mask_roi, left_center, left_axes, 0, 0, 360, 255, -1)
-        cv2.ellipse(mask_roi, right_center, right_axes, 0, 0, 360, 255, -1)
-        
-        # Apply Gaussian blur to soften mask edges (GPU-accelerated when available)
-        mask_roi = gpu_gaussian_blur(mask_roi, (15, 15), 5)
-        
-        # Place the mask ROI in the full-sized mask
-        mask[min_y:max_y, min_x:max_x] = mask_roi
-        
-        # Extract the masked area from the frame
-        eyes_cutout = frame[min_y:max_y, min_x:max_x].copy()
-        
-        # Create polygon points for visualization
-        def create_ellipse_points(center, axes):
-            t = np.linspace(0, 2*np.pi, 32)
-            x = center[0] + axes[0] * np.cos(t)
-            y = center[1] + axes[1] * np.sin(t)
-            return np.column_stack((x, y)).astype(np.int32)
-        
-        # Generate points for both ellipses
-        left_points = create_ellipse_points((left_eye_center[0], left_eye_center[1]), (left_width//2, left_height//2))
-        right_points = create_ellipse_points((right_eye_center[0], right_eye_center[1]), (right_width//2, right_height//2))
-        
-        # Combine points for both eyes
-        eyes_polygon = np.vstack([left_points, right_points])
-        
-    return mask, eyes_cutout, (min_x, min_y, max_x, max_y), eyes_polygon
-
-def create_curved_eyebrow(points):
-    if len(points) >= 5:
-        # Sort points by x-coordinate
-        sorted_idx = np.argsort(points[:, 0])
-        sorted_points = points[sorted_idx]
-        
-        # Calculate dimensions
-        x_min, y_min = np.min(sorted_points, axis=0)
-        x_max, y_max = np.max(sorted_points, axis=0)
-        width = x_max - x_min
-        height = y_max - y_min
-        
-        # Create more points for smoother curve
-        num_points = 50
-        x = np.linspace(x_min, x_max, num_points)
-        
-        # Fit quadratic curve through points for more natural arch
-        coeffs = np.polyfit(sorted_points[:, 0], sorted_points[:, 1], 2)
-        y = np.polyval(coeffs, x)
-        
-        # Increased offsets to create more separation
-        top_offset = height * 0.5  # Increased from 0.3 to shift up more
-        bottom_offset = height * 0.2  # Increased from 0.1 to shift down more
-        
-        # Create smooth curves
-        top_curve = y - top_offset
-        bottom_curve = y + bottom_offset
-        
-        # Create curved endpoints with more pronounced taper
-        end_points = 5
-        start_x = np.linspace(x[0] - width * 0.15, x[0], end_points)  # Increased taper
-        end_x = np.linspace(x[-1], x[-1] + width * 0.15, end_points)  # Increased taper
-        
-        # Create tapered ends
-        start_curve = np.column_stack((
-            start_x,
-            np.linspace(bottom_curve[0], top_curve[0], end_points)
-        ))
-        end_curve = np.column_stack((
-            end_x,
-            np.linspace(bottom_curve[-1], top_curve[-1], end_points)
-        ))
-        
-        # Combine all points to form a smooth contour
-        contour_points = np.vstack([
-            start_curve,
-            np.column_stack((x, top_curve)),
-            end_curve,
-            np.column_stack((x[::-1], bottom_curve[::-1]))
-        ])
-        
-        # Add slight padding for better coverage
-        center = np.mean(contour_points, axis=0)
-        vectors = contour_points - center
-        padded_points = center + vectors * 1.2  # Increased padding slightly
-        
-        return padded_points
-    return points
-
-def create_eyebrows_mask(face: Face, frame: Frame) -> (np.ndarray, np.ndarray, tuple, np.ndarray):
-    mask = np.zeros(frame.shape[:2], dtype=np.uint8)
-    eyebrows_cutout = None
-    landmarks = face.landmark_2d_106
-    if landmarks is not None:
-        # Left eyebrow landmarks (97-105) and right eyebrow landmarks (43-51)
-        left_eyebrow = landmarks[97:105].astype(np.float32)
-        right_eyebrow = landmarks[43:51].astype(np.float32)
-        
-        # Calculate centers and dimensions for each eyebrow
-        left_center = np.mean(left_eyebrow, axis=0)
-        right_center = np.mean(right_eyebrow, axis=0)
-        
-        # Calculate bounding box with padding adjusted by size
-        all_points = np.vstack([left_eyebrow, right_eyebrow])
-        padding_factor = modules.globals.eyebrows_mask_size
-        min_x = np.min(all_points[:, 0]) - 25 * padding_factor
-        max_x = np.max(all_points[:, 0]) + 25 * padding_factor
-        min_y = np.min(all_points[:, 1]) - 20 * padding_factor
-        max_y = np.max(all_points[:, 1]) + 15 * padding_factor
-        
-        # Ensure coordinates are within frame bounds
-        min_x = max(0, int(min_x))
-        min_y = max(0, int(min_y))
-        max_x = min(frame.shape[1], int(max_x))
-        max_y = min(frame.shape[0], int(max_y))
-        
-        # Create mask for the eyebrows region
-        mask_roi = np.zeros((max_y - min_y, max_x - min_x), dtype=np.uint8)
-        
-        try:
-            # Convert points to local coordinates
-            left_local = left_eyebrow - [min_x, min_y]
-            right_local = right_eyebrow - [min_x, min_y]
-            
-            def create_curved_eyebrow(points):
-                if len(points) >= 5:
-                    # Sort points by x-coordinate
-                    sorted_idx = np.argsort(points[:, 0])
-                    sorted_points = points[sorted_idx]
-                    
-                    # Calculate dimensions
-                    x_min, y_min = np.min(sorted_points, axis=0)
-                    x_max, y_max = np.max(sorted_points, axis=0)
-                    width = x_max - x_min
-                    height = y_max - y_min
-                    
-                    # Create more points for smoother curve
-                    num_points = 50
-                    x = np.linspace(x_min, x_max, num_points)
-                    
-                    # Fit quadratic curve through points for more natural arch
-                    coeffs = np.polyfit(sorted_points[:, 0], sorted_points[:, 1], 2)
-                    y = np.polyval(coeffs, x)
-                    
-                    # Increased offsets to create more separation
-                    top_offset = height * 0.5  # Increased from 0.3 to shift up more
-                    bottom_offset = height * 0.2  # Increased from 0.1 to shift down more
-                    
-                    # Create smooth curves
-                    top_curve = y - top_offset
-                    bottom_curve = y + bottom_offset
-                    
-                    # Create curved endpoints with more pronounced taper
-                    end_points = 5
-                    start_x = np.linspace(x[0] - width * 0.15, x[0], end_points)  # Increased taper
-                    end_x = np.linspace(x[-1], x[-1] + width * 0.15, end_points)  # Increased taper
-                    
-                    # Create tapered ends
-                    start_curve = np.column_stack((
-                        start_x,
-                        np.linspace(bottom_curve[0], top_curve[0], end_points)
-                    ))
-                    end_curve = np.column_stack((
-                        end_x,
-                        np.linspace(bottom_curve[-1], top_curve[-1], end_points)
-                    ))
-                    
-                    # Combine all points to form a smooth contour
-                    contour_points = np.vstack([
-                        start_curve,
-                        np.column_stack((x, top_curve)),
-                        end_curve,
-                        np.column_stack((x[::-1], bottom_curve[::-1]))
-                    ])
-                    
-                    # Add slight padding for better coverage
-                    center = np.mean(contour_points, axis=0)
-                    vectors = contour_points - center
-                    padded_points = center + vectors * 1.2  # Increased padding slightly
-                    
-                    return padded_points
-                return points
-            
-            # Generate and draw eyebrow shapes
-            left_shape = create_curved_eyebrow(left_local)
-            right_shape = create_curved_eyebrow(right_local)
-            
-            # Apply multi-stage blurring for natural feathering (GPU-accelerated when available)
-            # First, strong Gaussian blur for initial softening
-            mask_roi = gpu_gaussian_blur(mask_roi, (21, 21), 7)
-            
-            # Second, medium blur for transition areas
-            mask_roi = gpu_gaussian_blur(mask_roi, (11, 11), 3)
-            
-            # Finally, light blur for fine details
-            mask_roi = gpu_gaussian_blur(mask_roi, (5, 5), 1)
-            
-            # Normalize mask values
-            mask_roi = cv2.normalize(mask_roi, None, 0, 255, cv2.NORM_MINMAX)
-            
             # Place the mask ROI in the full-sized mask
             mask[min_y:max_y, min_x:max_x] = mask_roi
-            
-            # Extract the masked area from the frame
-            eyebrows_cutout = frame[min_y:max_y, min_x:max_x].copy()
-            
-            # Combine points for visualization
-            eyebrows_polygon = np.vstack([
-                left_shape + [min_x, min_y],
-                right_shape + [min_x, min_y]
-            ]).astype(np.int32)
-            
-        except Exception as e:
-            # Fallback to simple polygons if curve fitting fails
-            left_local = left_eyebrow - [min_x, min_y]
-            right_local = right_eyebrow - [min_x, min_y]
-            cv2.fillPoly(mask_roi, [left_local.astype(np.int32)], 255)
-            cv2.fillPoly(mask_roi, [right_local.astype(np.int32)], 255)
-            mask_roi = gpu_gaussian_blur(mask_roi, (21, 21), 7)
-            mask[min_y:max_y, min_x:max_x] = mask_roi
-            eyebrows_cutout = frame[min_y:max_y, min_x:max_x].copy()
-            eyebrows_polygon = np.vstack([left_eyebrow, right_eyebrow]).astype(np.int32)
-        
-    return mask, eyebrows_cutout, (min_x, min_y, max_x, max_y), eyebrows_polygon
 
-def apply_mask_area(
-    frame: np.ndarray,
-    cutout: np.ndarray,
-    box: tuple,
-    face_mask: np.ndarray,
-    polygon: np.ndarray,
-) -> np.ndarray:
-    min_x, min_y, max_x, max_y = box
-    box_width = max_x - min_x
-    box_height = max_y - min_y
+            # Extract the masked area from the *original* frame
+            mouth_cutout = frame[min_y:max_y, min_x:max_x].copy()
 
-    if (
-        cutout is None
-        or box_width is None
-        or box_height is None
-        or face_mask is None
-        or polygon is None
-    ):
+            lower_lip_polygon = expanded_landmarks # Return polygon in original frame coords
+            mouth_box = (min_x, min_y, max_x, max_y) # Return the calculated box
+        else:
+            # print("Warning: Invalid mouth mask bounding box after padding/clamping.") # Optional debug
+            pass
+
+    except IndexError as idx_e:
+        # print(f"Warning: Landmark index out of bounds during mouth mask creation: {idx_e}") # Optional debug
+        pass
+    except Exception as e:
+        print(f"Error in create_lower_mouth_mask: {e}") # Print unexpected errors
+        # import traceback
+        # traceback.print_exc()
+        pass
+
+    # Return values, ensuring defaults if errors occurred
+    return mask, mouth_cutout, mouth_box, lower_lip_polygon
+
+
+def draw_mouth_mask_visualization(
+    frame: Frame, face: Face, mouth_mask_data: tuple
+) -> Frame:
+
+    # Validate inputs
+    if frame is None or face is None or mouth_mask_data is None or len(mouth_mask_data) != 4:
+        return frame # Return original frame if inputs are invalid
+
+    mask, mouth_cutout, box, lower_lip_polygon = mouth_mask_data
+    (min_x, min_y, max_x, max_y) = box
+
+    # Check if polygon is valid for drawing
+    if lower_lip_polygon is None or not isinstance(lower_lip_polygon, np.ndarray) or len(lower_lip_polygon) < 3:
+        return frame # Cannot draw without a valid polygon
+
+    vis_frame = frame.copy()
+    height, width = vis_frame.shape[:2]
+
+    # Ensure box coordinates are valid integers within frame bounds
+    try:
+        min_x, min_y = max(0, int(min_x)), max(0, int(min_y))
+        max_x, max_y = min(width, int(max_x)), min(height, int(max_y))
+    except ValueError:
+        # print("Warning: Invalid coordinates for mask visualization box.")
         return frame
 
+    if max_x <= min_x or max_y <= min_y:
+        return frame # Invalid box
+
+    # Draw the lower lip polygon (green outline)
     try:
-        resized_cutout = gpu_resize(cutout, (box_width, box_height))
+         # Ensure polygon points are within frame boundaries before drawing
+         safe_polygon = lower_lip_polygon.copy()
+         safe_polygon[:, 0] = np.clip(safe_polygon[:, 0], 0, width - 1)
+         safe_polygon[:, 1] = np.clip(safe_polygon[:, 1], 0, height - 1)
+         cv2.polylines(vis_frame, [safe_polygon.astype(np.int32)], isClosed=True, color=(0, 255, 0), thickness=2)
+    except Exception as e:
+        print(f"Error drawing polygon for visualization: {e}") # Optional debug
+        pass
+
+    # Draw bounding box (red rectangle)
+    cv2.rectangle(vis_frame, (min_x, min_y), (max_x, max_y), (0, 0, 255), 2)
+
+    # Optional: Add labels
+    label_pos_y = min_y - 10 if min_y > 20 else max_y + 15 # Adjust position based on box location
+    label_pos_x = min_x
+    try:
+        cv2.putText(vis_frame, "Mouth Mask", (label_pos_x, label_pos_y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
+    except Exception as e:
+        # print(f"Error drawing text for visualization: {e}") # Optional debug
+        pass
+
+
+    return vis_frame
+
+
+def apply_mouth_area(
+    frame: np.ndarray,
+    mouth_cutout: np.ndarray,
+    mouth_box: tuple,
+    face_mask: np.ndarray, # Full face mask (for blending edges)
+    mouth_polygon: np.ndarray, # Specific polygon for the mouth area itself
+) -> np.ndarray:
+
+    # Basic validation
+    if (frame is None or mouth_cutout is None or mouth_box is None or
+        face_mask is None or mouth_polygon is None):
+        # print("Warning: Invalid input (None value) to apply_mouth_area") # Optional debug
+        return frame
+    if (mouth_cutout.size == 0 or face_mask.size == 0 or len(mouth_polygon) < 3):
+        # print("Warning: Invalid input (empty array/polygon) to apply_mouth_area") # Optional debug
+        return frame
+
+    try: # Wrap main logic in try-except
+        min_x, min_y, max_x, max_y = map(int, mouth_box) # Ensure integer coords
+        box_width = max_x - min_x
+        box_height = max_y - min_y
+
+        # Check box validity
+        if box_width <= 0 or box_height <= 0:
+            # print("Warning: Invalid mouth box dimensions in apply_mouth_area.")
+            return frame
+
+        # Define the Region of Interest (ROI) on the target frame (swapped frame)
+        frame_h, frame_w = frame.shape[:2]
+        # Clamp coordinates strictly within frame boundaries
+        min_y, max_y = max(0, min_y), min(frame_h, max_y)
+        min_x, max_x = max(0, min_x), min(frame_w, max_x)
+
+        # Recalculate box dimensions based on clamped coords
+        box_width = max_x - min_x
+        box_height = max_y - min_y
+        if box_width <= 0 or box_height <= 0:
+            # print("Warning: ROI became invalid after clamping in apply_mouth_area.")
+            return frame # ROI is invalid
+
         roi = frame[min_y:max_y, min_x:max_x]
 
-        if roi.shape != resized_cutout.shape:
-            resized_cutout = gpu_resize(
-                resized_cutout, (roi.shape[1], roi.shape[0])
-            )
+        # Ensure ROI extraction was successful
+        if roi.size == 0:
+            # print("Warning: Extracted ROI is empty in apply_mouth_area.")
+            return frame
 
-        color_corrected_area = apply_color_transfer(resized_cutout, roi)
-
-        # Create mask for the area
-        polygon_mask = np.zeros(roi.shape[:2], dtype=np.uint8)
-        
-        # Split points for left and right parts if needed
-        if len(polygon) > 50:  # Arbitrary threshold to detect if we have multiple parts
-            mid_point = len(polygon) // 2
-            left_points = polygon[:mid_point] - [min_x, min_y]
-            right_points = polygon[mid_point:] - [min_x, min_y]
-            cv2.fillPoly(polygon_mask, [left_points], 255)
-            cv2.fillPoly(polygon_mask, [right_points], 255)
+        # Resize mouth cutout from original frame to fit the ROI size
+        resized_mouth_cutout = None
+        if roi.shape[:2] != mouth_cutout.shape[:2]:
+             # Check if mouth_cutout has valid dimensions before resizing
+             if mouth_cutout.shape[0] > 0 and mouth_cutout.shape[1] > 0:
+                  resized_mouth_cutout = gpu_resize(mouth_cutout, (box_width, box_height), interpolation=cv2.INTER_LINEAR)
+             else:
+                 # print("Warning: mouth_cutout has invalid dimensions, cannot resize.")
+                 return frame # Cannot proceed without valid cutout
         else:
-            adjusted_polygon = polygon - [min_x, min_y]
-            cv2.fillPoly(polygon_mask, [adjusted_polygon], 255)
+             resized_mouth_cutout = mouth_cutout
 
-        # Apply strong initial feathering (GPU-accelerated when available)
-        polygon_mask = gpu_gaussian_blur(polygon_mask, (21, 21), 7)
+        # If resize failed or original was invalid
+        if resized_mouth_cutout is None or resized_mouth_cutout.size == 0:
+            # print("Warning: Mouth cutout is invalid after resize attempt.")
+            return frame
 
-        # Apply additional feathering
-        feather_amount = min(
-            30,
-            box_width // modules.globals.mask_feather_ratio,
-            box_height // modules.globals.mask_feather_ratio,
-        )
-        feathered_mask = cv2.GaussianBlur(
-            polygon_mask.astype(np.float32), (0, 0), feather_amount
-        )
+        # --- Mask Creation ---
+        # Create a mask based on the mouth_polygon, relative to the ROI
+        polygon_mask_roi = np.zeros(roi.shape[:2], dtype=np.uint8)
+        adjusted_polygon = mouth_polygon - [min_x, min_y]
+        cv2.fillPoly(polygon_mask_roi, [adjusted_polygon.astype(np.int32)], 255)
+
+        # Feather the edges with Gaussian blur for smooth blending
+        feather_amount = max(1, min(30, min(box_width, box_height) // 8))
+        kernel_size = 2 * feather_amount + 1
+        feathered_mask = cv2.GaussianBlur(polygon_mask_roi.astype(np.float32), (kernel_size, kernel_size), 0)
+
+        # Normalize to [0.0, 1.0]
         max_val = feathered_mask.max()
         if max_val > 1e-6:
-            feathered_mask *= np.float32(1.0 / max_val)
+            feathered_mask = feathered_mask / max_val
+        else:
+            feathered_mask.fill(0.0)
 
-        # Apply additional smoothing to the mask edges
-        feathered_mask = cv2.GaussianBlur(feathered_mask, (5, 5), 1)
+        # --- Blending: paste original mouth onto swapped face ---
+        if len(frame.shape) == 3 and frame.shape[2] == 3:
+            mask_3ch = feathered_mask[:, :, np.newaxis].astype(np.float32)
+            inv_mask = 1.0 - mask_3ch
 
-        face_mask_roi = face_mask[min_y:max_y, min_x:max_x]
-        combined_mask = feathered_mask * (face_mask_roi.astype(np.float32) * np.float32(1.0 / 255.0))
+            # Blend: (original_mouth * mask) + (swapped_face * (1 - mask))
+            blended_roi = (resized_mouth_cutout.astype(np.float32) * mask_3ch +
+                           roi.astype(np.float32) * inv_mask)
 
-        combined_mask_3ch = combined_mask[:, :, np.newaxis]
-        inv_mask = np.float32(1.0) - combined_mask_3ch
-        blended = (
-            color_corrected_area * combined_mask_3ch + roi * inv_mask
-        ).astype(np.uint8)
+            frame[min_y:max_y, min_x:max_x] = np.clip(blended_roi, 0, 255).astype(np.uint8)
 
-        # Apply face mask to blended result
-        face_mask_f32 = face_mask_roi[:, :, np.newaxis].astype(np.float32) * np.float32(1.0 / 255.0)
-        face_mask_3channel = np.broadcast_to(face_mask_f32, blended.shape)
-        final_blend = blended * face_mask_3channel + roi * (np.float32(1.0) - face_mask_3channel)
-
-        frame[min_y:max_y, min_x:max_x] = final_blend.astype(np.uint8)
     except Exception as e:
-        pass
+        print(f"Error applying mouth area: {e}") # Optional debug
+        # import traceback
+        # traceback.print_exc()
+        pass # Don't crash, just return the frame as is
 
     return frame
 
-def draw_mask_visualization(
-    frame: Frame,
-    mask_data: tuple,
-    label: str,
-    draw_method: str = "polygon"
-) -> Frame:
-    mask, cutout, (min_x, min_y, max_x, max_y), polygon = mask_data
 
-    vis_frame = frame.copy()
+def create_face_mask(face: Face, frame: Frame) -> np.ndarray:
+    """Creates a feathered mask covering the whole face area based on landmarks."""
+    if frame is None or not hasattr(frame, "shape") or len(frame.shape) < 2:
+        return np.zeros((0, 0), dtype=np.uint8)
 
-    # Ensure coordinates are within frame bounds
-    height, width = vis_frame.shape[:2]
-    min_x, min_y = max(0, min_x), max(0, min_y)
-    max_x, max_y = min(width, max_x), min(height, max_y)
+    mask = np.zeros(frame.shape[:2], dtype=np.uint8) # Start with uint8
 
-    if draw_method == "ellipse" and len(polygon) > 50:  # For eyes
-        # Split points for left and right parts
-        mid_point = len(polygon) // 2
-        left_points = polygon[:mid_point]
-        right_points = polygon[mid_point:]
-        
+    # Validate inputs
+    if face is None or not hasattr(face, 'landmark_2d_106'):
+        # print("Warning: Invalid face or frame for create_face_mask.")
+        return mask # Return empty mask
+
+    landmarks = face.landmark_2d_106
+    if landmarks is None or not isinstance(landmarks, np.ndarray) or landmarks.shape[0] < 106:
+        # print("Warning: Invalid or insufficient landmarks for face mask.")
+        return mask # Return empty mask
+
+    try: # Wrap main logic in try-except
+        # Filter out non-finite landmark values
+        if not np.all(np.isfinite(landmarks)):
+            # print("Warning: Non-finite values detected in landmarks for face mask.")
+            return mask
+
+        landmarks_int = landmarks.astype(np.int32)
+
+        # Use standard face outline landmarks (0-32)
+        # Use standard face outline (0-32)
+        face_outline = landmarks_int[0:33]
+
+        # Estimate forehead points to ensure mask covers the whole face (including forehead)
+        # This is critical for Poisson blending to work correctly on the forehead
+        eyebrows = landmarks_int[33:43]
+        if eyebrows.shape[0] > 0:
+            chin = landmarks_int[16]
+            eyebrow_center = np.mean(eyebrows, axis=0)
+            
+            # Vector from chin to eyebrows (upwards)
+            up_vector = eyebrow_center - chin
+            norm = np.linalg.norm(up_vector)
+            if norm > 0:
+                up_vector /= norm
+                
+                # Extend upwards by 1.0 of the chin-to-eyebrow distance (aggressive coverage)
+                # This ensures the mask covers the entire forehead for proper blending
+                forehead_offset = up_vector * (norm * 1.0)
+                
+                # Shift eyebrows up to create forehead points
+                forehead_points = eyebrows + forehead_offset
+                
+                # Expand the top points slightly outwards to cover forehead corners
+                # Calculate the center of the new top points
+                top_center = np.mean(forehead_points, axis=0)
+                
+                # Expand outwards by 20%
+                forehead_points = (forehead_points - top_center) * 1.2 + top_center
+                
+                # Combine outline and forehead points
+                face_outline = np.concatenate((face_outline, forehead_points.astype(np.int32)), axis=0)
+
+        # Calculate convex hull of these points
+        # Use try-except as convexHull can fail on degenerate input
         try:
-            # Fit ellipses to points - need at least 5 points
-            if len(left_points) >= 5 and len(right_points) >= 5:
-                # Convert points to the correct format for ellipse fitting
-                left_points = left_points.astype(np.float32)
-                right_points = right_points.astype(np.float32)
-                
-                # Fit ellipses
-                left_ellipse = cv2.fitEllipse(left_points)
-                right_ellipse = cv2.fitEllipse(right_points)
-                
-                # Draw the ellipses
-                cv2.ellipse(vis_frame, left_ellipse, (0, 255, 0), 2)
-                cv2.ellipse(vis_frame, right_ellipse, (0, 255, 0), 2)
-        except Exception as e:
-            # If ellipse fitting fails, draw simple rectangles as fallback
-            left_rect = cv2.boundingRect(left_points)
-            right_rect = cv2.boundingRect(right_points)
-            cv2.rectangle(vis_frame, 
-                        (left_rect[0], left_rect[1]), 
-                        (left_rect[0] + left_rect[2], left_rect[1] + left_rect[3]), 
-                        (0, 255, 0), 2)
-            cv2.rectangle(vis_frame,
-                        (right_rect[0], right_rect[1]),
-                        (right_rect[0] + right_rect[2], right_rect[1] + right_rect[3]),
-                        (0, 255, 0), 2)
-    else:  # For mouth and eyebrows
-        # Draw the polygon
-        if len(polygon) > 50:  # If we have multiple parts
-            mid_point = len(polygon) // 2
-            left_points = polygon[:mid_point]
-            right_points = polygon[mid_point:]
-            cv2.polylines(vis_frame, [left_points], True, (0, 255, 0), 2, cv2.LINE_AA)
-            cv2.polylines(vis_frame, [right_points], True, (0, 255, 0), 2, cv2.LINE_AA)
-        else:
-            cv2.polylines(vis_frame, [polygon], True, (0, 255, 0), 2, cv2.LINE_AA)
+             hull = cv2.convexHull(face_outline.astype(np.float32)) # Use float for accuracy
+             if hull is None or len(hull) < 3:
+                 # print("Warning: Convex hull calculation failed or returned too few points.")
+                 # Fallback: use bounding box of landmarks? Or just return empty mask?
+                 return mask
 
-    # Add label
-    cv2.putText(
-        vis_frame,
-        label,
-        (min_x, min_y - 10),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.5,
-        (255, 255, 255),
-        1,
-    )
+             # Draw the filled convex hull on the mask
+             cv2.fillConvexPoly(mask, hull.astype(np.int32), 255)
+        except Exception as hull_e:
+             print(f"Error creating convex hull for face mask: {hull_e}")
+             return mask # Return empty mask on error
 
-    return vis_frame
+
+        # Apply Gaussian blur to feather the mask edges (GPU-accelerated when available)
+        blur_k_size = getattr(modules.globals, "face_mask_blur", 31) # Default 31
+        blur_k_size = max(1, blur_k_size // 2 * 2 + 1) # Ensure odd and positive
+        mask = gpu_gaussian_blur(mask, (blur_k_size, blur_k_size), 0)
+
+        # --- Optional: Return float mask for apply_mouth_area ---
+        # mask = mask.astype(float) / 255.0
+        # ---
+
+    except IndexError:
+        # print("Warning: Landmark index out of bounds for face mask.") # Optional debug
+        pass
+    except Exception as e:
+        print(f"Error creating face mask: {e}") # Print unexpected errors
+        # import traceback
+        # traceback.print_exc()
+        pass
+
+    return mask # Return uint8 mask
+
+
+def apply_color_transfer(source, target):
+    """
+    Apply color transfer using LAB color space. Handles potential division by zero and ensures output is uint8.
+    """
+    # Input validation
+    if source is None or target is None or source.size == 0 or target.size == 0:
+        # print("Warning: Invalid input to apply_color_transfer.")
+        return source # Return original source if invalid input
+
+    # Ensure images are 3-channel BGR uint8
+    if len(source.shape) != 3 or source.shape[2] != 3 or source.dtype != np.uint8:
+        # print("Warning: Source image for color transfer is not uint8 BGR.")
+        # Attempt conversion if possible, otherwise return original
+        try:
+            if len(source.shape) == 2: # Grayscale
+                source = cv2.cvtColor(source, cv2.COLOR_GRAY2BGR)
+            source = np.clip(source, 0, 255).astype(np.uint8)
+            if len(source.shape) != 3 or source.shape[2] != 3:
+                raise ValueError("Conversion failed")
+        except Exception:
+            return source
+    if len(target.shape) != 3 or target.shape[2] != 3 or target.dtype != np.uint8:
+        # print("Warning: Target image for color transfer is not uint8 BGR.")
+        try:
+            if len(target.shape) == 2: # Grayscale
+                target = cv2.cvtColor(target, cv2.COLOR_GRAY2BGR)
+            target = np.clip(target, 0, 255).astype(np.uint8)
+            if len(target.shape) != 3 or target.shape[2] != 3:
+                raise ValueError("Conversion failed")
+        except Exception:
+             return source # Return original source if target invalid
+
+    result_bgr = source # Default to original source in case of errors
+
+    try:
+        # Convert to float32 [0, 1] range for LAB conversion
+        source_float = source.astype(np.float32) / 255.0
+        target_float = target.astype(np.float32) / 255.0
+
+        source_lab = cv2.cvtColor(source_float, cv2.COLOR_BGR2LAB)
+        target_lab = cv2.cvtColor(target_float, cv2.COLOR_BGR2LAB)
+
+        # Compute statistics
+        source_mean, source_std = cv2.meanStdDev(source_lab)
+        target_mean, target_std = cv2.meanStdDev(target_lab)
+
+        # Reshape for broadcasting
+        source_mean = source_mean.reshape((1, 1, 3))
+        source_std = source_std.reshape((1, 1, 3))
+        target_mean = target_mean.reshape((1, 1, 3))
+        target_std = target_std.reshape((1, 1, 3))
+
+        # Avoid division by zero or very small std deviations (add epsilon)
+        epsilon = 1e-6
+        source_std = np.maximum(source_std, epsilon)
+        # target_std = np.maximum(target_std, epsilon) # Target std can be small
+
+        # Perform color transfer in LAB space
+        result_lab = (source_lab - source_mean) * (target_std / source_std) + target_mean
+
+        # --- No explicit clipping needed in LAB space typically ---
+        # Clipping is handled implicitly by the conversion back to BGR and then to uint8
+
+        # Convert back to BGR float [0, 1]
+        result_bgr_float = cv2.cvtColor(result_lab, cv2.COLOR_LAB2BGR)
+
+        # Clip final BGR values to [0, 1] range before scaling to [0, 255]
+        result_bgr_float = np.clip(result_bgr_float, 0.0, 1.0)
+
+        # Convert back to uint8 [0, 255]
+        result_bgr = (result_bgr_float * 255.0).astype("uint8")
+
+    except cv2.error as e:
+         # print(f"OpenCV error during color transfer: {e}. Returning original source.") # Optional debug
+         return source # Return original source if conversion fails
+    except Exception as e:
+         # print(f"Unexpected color transfer error: {e}. Returning original source.") # Optional debug
+         # import traceback
+         # traceback.print_exc()
+         return source
+
+    return result_bgr
