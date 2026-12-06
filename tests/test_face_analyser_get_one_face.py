@@ -56,6 +56,13 @@ class Face:
 
 
 class GetOneFaceTests(unittest.TestCase):
+    def setUp(self):
+        # Stubs replace real modules in sys.modules; restore them afterwards so
+        # later tests (e.g. processor loading) import the real packages.
+        modules_patch = patch.dict(sys.modules)
+        modules_patch.start()
+        self.addCleanup(modules_patch.stop)
+
     def test_uses_supplied_detected_faces_without_reanalysing_frame(self):
         face_analyser = _load_face_analyser()
         right = Face(20)
