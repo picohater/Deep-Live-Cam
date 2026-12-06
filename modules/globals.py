@@ -1,10 +1,9 @@
 # --- START OF FILE globals.py ---
 
-import os
+import threading
 from typing import List, Dict, Any
 
-ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
-WORKFLOW_DIR = os.path.join(ROOT_DIR, "workflow")
+# Repo-root and models paths live in modules/paths.py.
 
 # Canonical media extensions, defined once so the file dialogs and
 # has_image_extension never drift. GIF is intentionally excluded: OpenCV's
@@ -91,7 +90,7 @@ det_size: int = DEFAULT_DET_SIZE
 # on USB 2.0. Higher 16:9 tiers (540/720/1080) selectable in UI.
 capture_resolution: tuple = (640, 480)
 
-# --- END OF FILE globals.py ---
-
-import threading
+# Serializes DirectML inference calls (DML sessions are not thread-safe).
 dml_lock = threading.Lock()
+
+# --- END OF FILE globals.py ---
