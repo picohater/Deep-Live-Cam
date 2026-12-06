@@ -16,6 +16,7 @@ import insightface
 from insightface.app import FaceAnalysis
 from modules.processors.frame.face_swapper import _fast_paste_back
 from modules import platform_info
+from modules.model_downloader import ensure_any
 
 platform_info.print_banner()
 
@@ -35,8 +36,12 @@ fa = FaceAnalysis(
     allowed_modules=["detection", "recognition", "landmark_2d_106"],
 )
 fa.prepare(ctx_id=0, det_size=(640, 640))
+# Same model preference as the app: fp16 first, fp32 fallback, auto-download.
+_swap_model_path = ensure_any(["inswapper_128_fp16.onnx", "inswapper_128.onnx"])
+if _swap_model_path is None:
+    sys.exit("Could not find or download the inswapper model into models/.")
 swap_model = insightface.model_zoo.get_model(
-    "models/inswapper_128.onnx",
+    _swap_model_path,
     providers=_providers,
 )
 face_size = swap_model.input_size[0]

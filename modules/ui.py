@@ -72,7 +72,6 @@ from modules.processors.frame.async_enhancer import AsyncLiveEnhancer
 from modules.virtual_camera import VirtualCameraOutput
 from modules.processors.frame.core import get_frame_processors_modules
 from modules.utilities import (
-    has_image_extension,
     is_image,
     is_video,
 )
@@ -427,21 +426,9 @@ def update_status(text: str) -> None:
 
 
 def check_and_ignore_nsfw(target, destroy: Optional[Callable] = None) -> bool:
-    from numpy import ndarray
-    from modules.predicter import predict_frame, predict_image, predict_video
+    from modules.predicter import check_and_ignore_nsfw as _check
 
-    check_nsfw = None
-    if isinstance(target, str):
-        check_nsfw = predict_image if has_image_extension(target) else predict_video
-    elif isinstance(target, ndarray):
-        check_nsfw = predict_frame
-
-    if check_nsfw and check_nsfw(target):
-        if destroy:
-            destroy(to_quit=False)
-        update_status("Processing ignored!")
-        return True
-    return False
+    return _check(target, update_status, destroy)
 
 
 # ─── camera enumeration (unchanged from tk version) ──────────────────────
